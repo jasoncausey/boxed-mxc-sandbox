@@ -4,6 +4,8 @@
 //   boxed [options] <name> [program args...]
 //   boxed [options] --config FILE [program args...]
 //
+//   boxed --list-configs
+//
 // Options: --debug, --dry-run, --print-config, --show-config, --allow-symlink PATH[:rw], --allow-port PORT,
 //          --allow-host HOST, --deny-host HOST.
 //
@@ -55,8 +57,8 @@ function die(message, code = 2) {
 }
 
 function parseArgs(argv) {
-  const flags = { debug: false, dryRun: false, printConfig: false, showConfig: false, config: null, allowSymlinks: [], allowPorts: [],
-    allowHosts: [], denyHosts: [] };
+  const flags = { debug: false, dryRun: false, printConfig: false, showConfig: false, listConfigs: false, config: null,
+    allowSymlinks: [], allowPorts: [], allowHosts: [], denyHosts: [] };
   let i = 0;
   for (; i < argv.length; i++) {
     const arg = argv[i];
@@ -64,6 +66,7 @@ function parseArgs(argv) {
     else if (arg === '--dry-run') flags.dryRun = true;
     else if (arg === '--print-config') flags.printConfig = true;
     else if (arg === '--show-config') flags.showConfig = true;
+    else if (arg === '--list-configs') flags.listConfigs = true;
     else if (arg === '--config') {
       if (++i >= argv.length) die('--config requires a file path');
       flags.config = argv[i];
@@ -99,6 +102,10 @@ function parseArgs(argv) {
   }
   if (flags.config === '') die('--config requires a file path');
   if (flags.allowSymlinks.some((arg) => /^(:(ro|rw))?$/.test(arg))) die('--allow-symlink requires a path');
+  if (flags.listConfigs) {
+    if (i < argv.length || flags.config) die('--list-configs takes no config or program');
+    return { flags, name: null, programArgs: [] };
+  }
   if (flags.config) return { flags, name: null, programArgs: argv.slice(i) };
   if (i >= argv.length) usage(2);
   return { flags, name: argv[i], programArgs: argv.slice(i + 1) };
@@ -108,12 +115,14 @@ function usage(code) {
   const text = [
     'Usage: boxed [options] <name> [program args...]',
     '       boxed [options] --config FILE [program args...]',
+    '       boxed --list-configs',
     '',
     `  <name>          loads ${path.join(configDir(), '<name>.json')}`,
     '  --debug         print the resolved request and enable MXC diagnostics (generated profile, etc.)',
     '  --dry-run       have MXC validate the request without running the program',
     '  --print-config  print the resolved MXC request JSON and exit',
     '  --show-config   summarise what the program would be allowed to do, and exit',
+    '  --list-configs  list the named configs and the program each one runs, and exit',
     '  --config FILE   load FILE instead of a named config; the program to run defaults to',
     '                  FILE\'s basename, and program args starting with "-" go after "--"',
     '  --allow-symlink PATH[:rw]',
@@ -136,6 +145,38 @@ function configDir() {
   if (process.env.BOXED_CONFIG_DIR) return process.env.BOXED_CONFIG_DIR;
   const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
   return path.join(xdg, 'boxed');
+}
+
+// The --list-configs view: each <name>.json in the config directory and what it runs.
+function listConfigs() {
+  const dir = configDir();
+  let names;
+  try {
+    names = readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => !entry.isDirectory() && entry.name.endsWith('.json') && entry.name !== '.json')
+      .map((entry) => entry.name.slice(0, -'.json'.length))
+      .sort();
+  } catch (error) {
+    if (error.code !== 'ENOENT') die(`cannot read ${dir}: ${error.message}`);
+    names = [];
+  }
+  if (!names.length) {
+    console.log(`no configs in ${dir}`);
+    return;
+  }
+  console.log(`configs in ${dir}`);
+  const width = Math.max(...names.map((name) => name.length)) + 2;
+  for (const name of names) {
+    let runs;
+    try {
+      const config = JSON.parse(readFileSync(path.join(dir, `${name}.json`), 'utf8'));
+      const commandLine = config?.process?.commandLine;
+      runs = typeof commandLine === 'string' ? commandLine : (config?.boxed?.command ?? name);
+    } catch (error) {
+      runs = `(cannot read: ${error.message})`;
+    }
+    console.log(`  ${name.padEnd(width)}${runs}`);
+  }
 }
 
 function cacheDir() {
@@ -820,6 +861,10 @@ function showConfig(request, proxy, { file, privateTmp, tmp, hostEnv, configEnv,
 
 async function main() {
   const { flags, name, programArgs } = parseArgs(process.argv.slice(2));
+  if (flags.listConfigs) {
+    listConfigs();
+    return;
+  }
   try {
     process.cwd();
   } catch {

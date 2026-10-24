@@ -11,6 +11,7 @@ I created `boxed` so I can feel more confident in using local-only models on dat
 ```
 boxed [options] <name> [program args...]
 boxed [options] --config FILE [program args...]
+boxed --list-configs
 ```
 
 The first form loads `<name>.json` from the config directory: `$BOXED_CONFIG_DIR`, else `$XDG_CONFIG_HOME/boxed`, else `~/.config/boxed`. The second loads `FILE` directly and takes no `<name>`.
@@ -24,6 +25,7 @@ The first form loads `<name>.json` from the config directory: `$BOXED_CONFIG_DIR
 | `--deny-host HOST`          | Have the proxy refuse `HOST` for this run (see [Host rules](#host-rules)). May be repeated.                                                       |
 | `--print-config`            | Print the resolved MXC request JSON and exit.                                                                                                     |
 | `--show-config`             | Summarise what the program would be allowed to read, write and reach, and exit (see [Checking a config](#checking-a-config)).                     |
+| `--list-configs`            | List the named configs in the config directory, with the program each one runs, and exit.                                                         |
 | `--dry-run`                 | Have MXC validate the request without running the program.                                                                                        |
 | `--debug`                   | Print the resolved request and enable MXC diagnostics.                                                                                            |
 | `-h`, `--help`              | Print the usage summary and exit.                                                                                                                 |
@@ -196,6 +198,24 @@ boxed --deny-host '*.sentry.io' claude
 
 - `--allow-host` only opens things up. If the program can already reach any host (`external` is `"allow"` and there is no `allowHosts`), the flag is ignored with a warning, rather than closing everything else.
 - Without `boxed.proxy`, either flag starts the proxy for that run, as `--allow-port` does, with `external` taken from `network.egress.default`.
+
+### Filesystem access
+
+A path the config does not mention is denied: the program can neither read nor write it. The exceptions, which MXC grants on its own, are:
+
+- read-only: the system locations a program needs to start, which on macOS are `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/libexec`, `/usr/share`, `/System`, `/Library`, `/private/etc` and a few entries under `/private/var/db`;
+- read-write: `/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom` and the terminal;
+- file metadata everywhere: the program can see that a path exists, and its size and dates, but not read what is in it or list a directory it has no grant for.
+
+Anything else, including `/opt/homebrew`, `/usr/local` and the rest of your home directory, needs a grant. The private temp directory is granted by `boxed` (see [Temp directory](#temp-directory)).
+
+When entries overlap, they are applied in this order:
+
+1. `deniedPaths` win over everything, at any depth. A deny on a directory covers everything beneath it, even an entry granted inside it.
+2. Between `readwritePaths` and `readonlyPaths`, the deeper entry wins. A read-only directory inside a writable one stays read-only, and a writable directory inside a read-only one stays writable.
+3. A path listed in both `readwritePaths` and `readonlyPaths` is read-only.
+
+`--debug` prints the profile MXC generates, which is the final word on what a run allows. The list above was checked on macOS; Linux uses Bubblewrap, whose defaults may differ.
 
 ### Paths and variables
 
