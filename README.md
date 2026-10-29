@@ -37,7 +37,7 @@ boxed claude -p 'hello'
 boxed --config examples/claude.json -- -p 'hello'
 ```
 
-Set `BOXED_MXC_EXEC` to use an MXC executor binary other than the one shipped in `@microsoft/mxc-sdk`.
+Set `BOXED_MXC_EXEC` to use an MXC executor binary other than the one shipped in `@microsoft/mxc-sdk`. On macOS, if every run exits at once with status 137, the system is likely refusing the executor's code signature, as it does on some FUSE and network volumes; `boxed` says so when it happens. Copy the executor to a local disk and point `BOXED_MXC_EXEC` at the copy.
 
 ## Installation
 

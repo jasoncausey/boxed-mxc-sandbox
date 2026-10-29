@@ -941,6 +941,14 @@ async function main() {
         if (planted.length > 10) console.error(`boxed:   and ${planted.length - 10} more`);
       }
     }
+    // A killed program shows up as an exit code from the executor, so a SIGKILL here hit the
+    // executor itself. On macOS that is usually AMFI refusing its code signature at launch.
+    if (signal === 'SIGKILL' && process.platform === 'darwin') {
+      console.error(`boxed: the MXC executor ${executor} was killed (SIGKILL). If this happens on every ` +
+                    'run, macOS may be refusing its code signature, which happens on some FUSE and network ' +
+                    'volumes; `log show --last 5m --predicate \'sender == "AppleMobileFileIntegrity"\'` ' +
+                    'would say. Copy it to a local disk and set BOXED_MXC_EXEC to the copy.');
+    }
     process.exit(signal ? 128 + (os.constants.signals[signal] ?? 0) : code ?? 1);
   });
 }
