@@ -27,8 +27,9 @@
 // --allow-symlink link it changed, and reports symlinks it created that lead outside
 // the sandbox.
 //
-// A config with "boxed.proxy" gets a filtering proxy for the length of the run. It lives
-// in this process, so it cannot outlive boxed however boxed exits.
+// A config with "boxed.proxy" gets a filtering proxy for the length of the run, and one with
+// "boxed.socketForwards" gets Unix sockets relayed to local ports. Both live in this
+// process, so they cannot outlive boxed however boxed exits.
 
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -42,6 +43,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
+import { MAX_SOCKET_PATH, startSocketForwards } from '../lib/forward.js';
 import { parseHostRule, startProxy } from '../lib/proxy.js';
 
 const DEFAULT_PASS_ENV = [
@@ -503,7 +505,7 @@ function buildRequest(name, programArgs, flags, runDir) {
   validate(file, isObject(boxed), '"boxed" must be an object');
   const {
     command = name ?? path.basename(file, '.json'), passEnv = DEFAULT_PASS_ENV,
-    privateTmp = true, proxy, darwin, linux, ...unknown
+    privateTmp = true, proxy, socketForwards = {}, darwin, linux, ...unknown
   } = boxed;
   if (Object.keys(unknown).length) die(`${file}: unknown "boxed" keys: ${Object.keys(unknown).join(', ')}`);
   validate(file, typeof command === 'string' && command !== '', '"boxed.command" must be a non-empty string');
@@ -530,6 +532,12 @@ function buildRequest(name, programArgs, flags, runDir) {
         try { parseHostRule(host); } catch (error) { die(`${file}: "boxed.proxy.${key}": ${error.message}`); }
       }
     }
+  }
+
+  validate(file, isObject(socketForwards), '"boxed.socketForwards" must be an object of "PATH": PORT');
+  for (const [socketPath, port] of Object.entries(socketForwards)) {
+    validate(file, Number.isInteger(port) && port >= 1 && port <= 65535,
+      `"boxed.socketForwards" entry ${JSON.stringify(socketPath)} must map to a port number`);
   }
 
   const platformOverride = { darwin, linux }[process.platform];
@@ -770,6 +778,37 @@ function buildRequest(name, programArgs, flags, runDir) {
     }
   }
 
+  // The sandbox lets the program connect to a Unix socket only where it may write, so a
+  // forward anywhere else would be set up and then refused.
+  const forwards = Object.entries(socketForwards).map(([entry, port]) => {
+    const expanded = expandTilde(expand(entry, vars, {
+      onMissing: (variable) => die(`${file}: ${variable} in "boxed.socketForwards" has no value`),
+    }));
+    if (!path.isAbsolute(expanded) || expanded.includes('${')) {
+      die(`${file}: boxed.socketForwards entry ${JSON.stringify(entry)} is not an absolute path ` +
+          '(only a leading "~/" and ${CWD}, ${HOME}, ${TMPDIR}, ${env:NAME} are expanded)');
+    }
+    const socketPath = path.resolve(expanded);
+    const len = Buffer.byteLength(socketPath);
+    if (len > MAX_SOCKET_PATH) {
+      die(`${file}: boxed.socketForwards entry ${JSON.stringify(entry)} expands to ${socketPath}, ` +
+          `which is ${len} bytes long; a socket path can be at most ${MAX_SOCKET_PATH}`);
+    }
+    const dir = realOrSelf(path.dirname(socketPath));
+    const deniedBy = fs.deniedPaths.find((d) => isWithin(dir, realOrSelf(d)));
+    if (deniedBy) die(`${file}: boxed.socketForwards entry ${socketPath} is inside ${deniedBy}, which is denied`);
+    // The closest grant wins, as it does in the generated profile.
+    const closest = (paths) => paths.map(realOrSelf).filter((p) => isWithin(dir, p))
+      .reduce((best, p) => (best === null || p.length > best.length ? p : best), null);
+    const rw = closest(fs.readwritePaths);
+    const ro = closest(fs.readonlyPaths);
+    if (rw === null || (ro !== null && ro.length > rw.length)) {
+      die(`${file}: boxed.socketForwards entry ${socketPath} is not in a read-write path, ` +
+          'so the program could not connect to it; ${TMPDIR} is a good place for one');
+    }
+    return { socketPath, port };
+  });
+
   // Where to look afterwards for symlinks the program left behind: what the config made
   // writable, and not the temp directory, which is deleted anyway.
   const scan = {
@@ -779,14 +818,14 @@ function buildRequest(name, programArgs, flags, runDir) {
   };
 
   const summary = { file, privateTmp, tmp, hostEnv, configEnv, shown, shownCommandLine };
-  return { request: merged, proxy: activeProxy, watched, scan, summary };
+  return { request: merged, proxy: activeProxy, forwards, watched, scan, summary };
 }
 
 // The --show-config view: what the program may touch, in words, with the request's
 // remaining MXC settings listed as they are. Variable values are left out because they
 // can hold secrets: process.env is listed by name, and elsewhere ${env:NAME} is printed
 // unexpanded. Paths are the exception, since what they lead to is the point.
-function showConfig(request, proxy, { file, privateTmp, tmp, hostEnv, configEnv, shown, shownCommandLine }) {
+function showConfig(request, proxy, forwards, { file, privateTmp, tmp, hostEnv, configEnv, shown, shownCommandLine }) {
   const home = os.homedir();
   const tilde = (p) => (isWithin(p, home) && p !== home ? `~/${path.relative(home, p)}` : p);
   const lines = [];
@@ -835,6 +874,13 @@ function showConfig(request, proxy, { file, privateTmp, tmp, hostEnv, configEnv,
     if (Object.keys(egressRules).length) row('rules', JSON.stringify(egressRules));
     row('local', ingress.hostLoopback === 'allow' ? 'every port' : 'none');
   }
+  if (forwards.length) {
+    row('sockets', forwards.map(({ socketPath, port }) => {
+      const where = privateTmp && isWithin(socketPath, tmp)
+        ? path.join('$TMPDIR', path.relative(tmp, socketPath)) : tilde(socketPath);
+      return `${where} -> local port ${port}`;
+    }));
+  }
   const { hostLoopback, ...otherIngress } = shownIngress;
   if (Object.keys(otherIngress).length) row('ingress', JSON.stringify(otherIngress));
   if (Object.keys(otherNet).length) row('other', JSON.stringify(otherNet));
@@ -873,9 +919,9 @@ async function main() {
     die('the current directory no longer exists; cd into it again (cd "$PWD") and retry');
   }
   const runDir = createRunDir();
-  const { request, proxy, watched, scan, summary } = buildRequest(name, programArgs, flags, runDir);
+  const { request, proxy, forwards, watched, scan, summary } = buildRequest(name, programArgs, flags, runDir);
   if (flags.showConfig) {
-    showConfig(request, proxy, summary);
+    showConfig(request, proxy, forwards, summary);
     return;
   }
 
@@ -900,6 +946,18 @@ async function main() {
     console.log(json);
     running?.close();
     return;
+  }
+
+  if (forwards.length && !flags.dryRun) {
+    let relays;
+    try {
+      relays = await startSocketForwards(forwards, {
+        log: flags.debug ? (message) => console.error(`boxed: ${message}`) : undefined,
+      });
+    } catch (error) {
+      die(`cannot set up boxed.socketForwards: ${error.message}`);
+    }
+    process.on('exit', relays.close);
   }
 
   const executor = findExecutor();
