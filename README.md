@@ -117,6 +117,7 @@ A config is an [MXC request](https://github.com/microsoft/mxc/blob/main/docs/sch
 | `passEnv`         | Host environment variables to pass through. Replaces the default, a short list: `PATH`, `HOME`, `TERM`, `LANG` and similar.   |
 | `privateTmp`      | Give the program its own temp directory and deny the shared ones (see [Temp directory](#temp-directory)). Defaults to `true`. |
 | `proxy`           | Route the program's network traffic through a filtering proxy that `boxed` runs, optionally limited by host (see [Proxy](#proxy)). Off unless set. |
+| `socketForwards`  | Unix sockets that `boxed` relays to ports on this machine, for clients that cannot use the proxy (see [Socket forwards](#socket-forwards)). |
 | `darwin`, `linux` | Request fragment merged in on that platform. Objects merge key by key, arrays concatenate, other values replace.              |
 
 Any other key under `boxed` is an error.
@@ -198,6 +199,28 @@ boxed --deny-host '*.sentry.io' claude
 
 - `--allow-host` only opens things up. If the program can already reach any host (`external` is `"allow"` and there is no `allowHosts`), the flag is ignored with a warning, rather than closing everything else.
 - Without `boxed.proxy`, either flag starts the proxy for that run, as `--allow-port` does, with `external` taken from `network.egress.default`.
+
+#### Socket forwards
+
+Some clients cannot use an HTTP proxy at all. PostgreSQL's `psql` and libpq, for example, open their own connections and ignore the proxy variables, so `loopbackPorts` does not help them. The sandbox does let the program connect to a Unix socket in a directory it can write to, so `boxed.socketForwards` puts one there and relays each connection to a fixed port on this machine:
+
+```json
+"process": { "env": ["PGHOST=${TMPDIR}"] },
+"boxed": {
+  "proxy": { "loopbackPorts": [11434], "external": "deny" },
+  "socketForwards": { "${TMPDIR}/.s.PGSQL.5432": 5432 }
+}
+```
+
+libpq looks for `.s.PGSQL.<port>` in the directory `PGHOST` names, so `psql` inside the sandbox connects to the PostgreSQL server listening on `localhost:5432`. Everything else stays as the rest of the config has it: here only port 11434 is open through the proxy, and a direct `psql -h 127.0.0.1` is still refused.
+
+- Each key is a socket path and each value a port. Paths take `~/`, `${CWD}`, `${HOME}`, `${TMPDIR}` and `${env:NAME}`, as filesystem paths do.
+- The socket must be in a read-write path, and not under a read-only or denied one inside it. `${TMPDIR}` is the usual place: it is private to the run and removed afterwards.
+- A socket path is limited to 103 bytes on macOS and 107 on Linux. The private temp directory is short enough unless `XDG_CACHE_HOME` is long.
+- `boxed` creates the socket before the program starts and removes it afterwards. A stale socket left at the path by a killed run is replaced; a live one, or anything that is not a socket, is an error.
+- The relay connects to `127.0.0.1`, then `::1`, on the given port. It works with or without `boxed.proxy`, and `--print-config` and `--dry-run` do not create the socket.
+- The program can reach that service with whatever access it gives any local client. For PostgreSQL, a default Homebrew install trusts every local connection, so the program can log in as any role, including a superuser. Give it a role of its own with only the rights it needs, and require a password in `pg_hba.conf`.
+- This has been checked on macOS. Bubblewrap on Linux should allow it, since the socket is reached through a bind-mounted path, but it is untested.
 
 ### Filesystem access
 
