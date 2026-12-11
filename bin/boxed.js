@@ -7,7 +7,7 @@
 //   boxed --list-configs
 //
 // Options: --debug, --dry-run, --print-config, --show-config, --allow-symlink PATH[:rw], --allow-port PORT,
-//          --allow-host HOST, --deny-host HOST.
+//          --allow-host HOST, --deny-host HOST, --forward-socket PATH:PORT.
 //
 // Configs live in $BOXED_CONFIG_DIR, else $XDG_CONFIG_HOME/boxed, else ~/.config/boxed,
 // one file per program: <name>.json. Each file is an MXC request JSON
@@ -19,6 +19,7 @@
 // current directory) points at, for this run only. PATH:rw grants write access as well.
 // --allow-port PORT opens one more port on this machine through the proxy, for this run only.
 // --allow-host HOST and --deny-host HOST add to the proxy's host lists for this run only.
+// --forward-socket PATH:PORT adds to boxed.socketForwards for this run only.
 //
 // Each run gets a private directory under $XDG_CACHE_HOME/boxed (else ~/.cache/boxed)
 // that holds the request handed to MXC and the program's TMPDIR; it is removed on exit.
@@ -60,7 +61,7 @@ function die(message, code = 2) {
 
 function parseArgs(argv) {
   const flags = { debug: false, dryRun: false, printConfig: false, showConfig: false, listConfigs: false, config: null,
-    allowSymlinks: [], allowPorts: [], allowHosts: [], denyHosts: [] };
+    allowSymlinks: [], allowPorts: [], allowHosts: [], denyHosts: [], forwardSockets: [] };
   let i = 0;
   for (; i < argv.length; i++) {
     const arg = argv[i];
@@ -85,6 +86,14 @@ function parseArgs(argv) {
       const port = /^\d+$/.test(value) ? Number(value) : NaN;
       if (!(port >= 1 && port <= 65535)) die(`--allow-port: ${JSON.stringify(value)} is not a port number`);
       flags.allowPorts.push(port);
+    }
+    else if (arg === '--forward-socket' || arg.startsWith('--forward-socket=')) {
+      if (arg === '--forward-socket' && ++i >= argv.length) die('--forward-socket requires PATH:PORT');
+      const value = arg === '--forward-socket' ? argv[i] : arg.slice('--forward-socket='.length);
+      const match = /^(.+):(\d+)$/s.exec(value);
+      const port = match ? Number(match[2]) : NaN;
+      if (!(port >= 1 && port <= 65535)) die(`--forward-socket: ${JSON.stringify(value)} is not PATH:PORT`);
+      flags.forwardSockets.push({ entry: match[1], port });
     }
     else if (/^--(allow|deny)-host(=|$)/.test(arg)) {
       const [option, inline] = arg.split(/=(.*)/s);
@@ -138,6 +147,9 @@ function usage(code) {
     '                  boxed proxy otherwise keeps it off the internet; may be repeated',
     '  --deny-host HOST',
     '                  have the boxed proxy refuse HOST (same forms); may be repeated',
+    '  --forward-socket PATH:PORT',
+    '                  relay a Unix socket at PATH to PORT on this machine (PATH relative to the',
+    '                  current directory, or e.g. \'${TMPDIR}/.s.PGSQL.5432\'); may be repeated',
   ].join('\n');
   (code === 0 ? console.log : console.error)(text);
   process.exit(code);
@@ -780,34 +792,48 @@ function buildRequest(name, programArgs, flags, runDir) {
 
   // The sandbox lets the program connect to a Unix socket only where it may write, so a
   // forward anywhere else would be set up and then refused.
-  const forwards = Object.entries(socketForwards).map(([entry, port]) => {
-    const expanded = expandTilde(expand(entry, vars, {
-      onMissing: (variable) => die(`${file}: ${variable} in "boxed.socketForwards" has no value`),
+  // --forward-socket entries come after the config's, and may be relative to the current
+  // directory; on the command line ${TMPDIR} has to be written in single quotes.
+  const forwardEntries = [
+    ...Object.entries(socketForwards).map(([entry, port]) => ({
+      entry, port, where: `${file}: boxed.socketForwards entry ${JSON.stringify(entry)}` })),
+    ...flags.forwardSockets.map(({ entry, port }) => ({
+      entry, port, relative: true, where: `--forward-socket ${entry}` })),
+  ];
+  const forwards = [];
+  for (const { entry, port, relative, where } of forwardEntries) {
+    let expanded = expandTilde(expand(entry, vars, {
+      onMissing: (variable) => die(`${where}: ${variable} has no value`),
     }));
+    if (relative && !expanded.includes('${')) expanded = path.resolve(cwd, expanded);
     if (!path.isAbsolute(expanded) || expanded.includes('${')) {
-      die(`${file}: boxed.socketForwards entry ${JSON.stringify(entry)} is not an absolute path ` +
+      die(`${where} is not an absolute path ` +
           '(only a leading "~/" and ${CWD}, ${HOME}, ${TMPDIR}, ${env:NAME} are expanded)');
     }
     const socketPath = path.resolve(expanded);
     const len = Buffer.byteLength(socketPath);
     if (len > MAX_SOCKET_PATH) {
-      die(`${file}: boxed.socketForwards entry ${JSON.stringify(entry)} expands to ${socketPath}, ` +
+      die(`${where} expands to ${socketPath}, ` +
           `which is ${len} bytes long; a socket path can be at most ${MAX_SOCKET_PATH}`);
     }
     const dir = realOrSelf(path.dirname(socketPath));
     const deniedBy = fs.deniedPaths.find((d) => isWithin(dir, realOrSelf(d)));
-    if (deniedBy) die(`${file}: boxed.socketForwards entry ${socketPath} is inside ${deniedBy}, which is denied`);
+    if (deniedBy) die(`${where}: ${socketPath} is inside ${deniedBy}, which is denied`);
     // The closest grant wins, as it does in the generated profile.
     const closest = (paths) => paths.map(realOrSelf).filter((p) => isWithin(dir, p))
       .reduce((best, p) => (best === null || p.length > best.length ? p : best), null);
     const rw = closest(fs.readwritePaths);
     const ro = closest(fs.readonlyPaths);
     if (rw === null || (ro !== null && ro.length > rw.length)) {
-      die(`${file}: boxed.socketForwards entry ${socketPath} is not in a read-write path, ` +
+      die(`${where}: ${socketPath} is not in a read-write path, ` +
           'so the program could not connect to it; ${TMPDIR} is a good place for one');
     }
-    return { socketPath, port };
-  });
+    const same = forwards.find((f) => f.socketPath === socketPath);
+    if (same && same.port !== port) {
+      die(`${where}: ${socketPath} is already forwarded to port ${same.port}`);
+    }
+    if (!same) forwards.push({ socketPath, port });
+  }
 
   // Where to look afterwards for symlinks the program left behind: what the config made
   // writable, and not the temp directory, which is deleted anyway.
@@ -955,7 +981,7 @@ async function main() {
         log: flags.debug ? (message) => console.error(`boxed: ${message}`) : undefined,
       });
     } catch (error) {
-      die(`cannot set up boxed.socketForwards: ${error.message}`);
+      die(`cannot set up socket forwards: ${error.message}`);
     }
     process.on('exit', relays.close);
   }

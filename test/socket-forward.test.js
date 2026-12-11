@@ -144,7 +144,7 @@ describe('boxed.socketForwards in a config', () => {
       [{ '${TMPDIR}/a.sock': 'x' }, /must map to a port number/],
       [{ '${TMPDIR}/a.sock': 70000 }, /must map to a port number/],
       [{ 'relative.sock': 5432 }, /not an absolute path/],
-      [{ '${NOPE}/a.sock': 5432 }, /\$\{NOPE\} in "boxed.socketForwards" has no value/],
+      [{ '${NOPE}/a.sock': 5432 }, /\$\{NOPE\} has no value/],
       [{ [`\${TMPDIR}/${'x'.repeat(MAX_SOCKET_PATH)}`]: 5432 }, /at most/],
       [{ [path.join(os.homedir(), 'a.sock')]: 5432 }, /not in a read-write path/],
     ];
@@ -204,5 +204,54 @@ describe('boxed.socketForwards in a config', () => {
     chmodSync(executor, 0o755);
     assert.equal(run(['--print-config', '--config', file]).status, 0);
     assert.equal(run(['--dry-run', '--config', file], { BOXED_MXC_EXEC: executor }).status, 0);
+  });
+});
+
+describe('--forward-socket', () => {
+  test('adds a socket for the run, relative to the current directory', async () => {
+    const sock = path.join(dir, 'flag.sock');
+    const executor = path.join(dir, 'executor-flag');
+    writeFileSync(executor, `#!/bin/sh\nexec "${process.execPath}" -e '
+      const c = require("net").connect(${JSON.stringify(sock)});
+      let got = ""; c.on("data", (d) => { got += d; c.end(); });
+      c.on("close", () => { console.log("got:" + got); });
+      c.on("error", (e) => { console.log("error:" + e.message); process.exit(1); });
+      c.write("flagged");'\n`);
+    chmodSync(executor, 0o755);
+    const file = writeConfig({ filesystem: { readwritePaths: ['${CWD}'] } });
+    const result = await runAsync(['--forward-socket', `flag.sock:${echoPort}`, '--config', file],
+      { BOXED_MXC_EXEC: executor });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /got:flagged/);
+    assert.ok(!existsSync(sock), 'socket left behind');
+  });
+
+  test('expands ${TMPDIR} and shows alongside the config\'s entries', () => {
+    const file = writeConfig({ boxed: { socketForwards: { '${TMPDIR}/a': 5432 } } });
+    const result = run(['--show-config', '--forward-socket=${TMPDIR}/b:6543', '--config', file]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /sockets +\$TMPDIR\/a -> local port 5432\n +\$TMPDIR\/b -> local port 6543/);
+  });
+
+  test('accepts the same socket and port twice, but not a second port', () => {
+    const file = writeConfig({ boxed: { socketForwards: { '${TMPDIR}/a': 5432 } } });
+    const same = run(['--show-config', '--forward-socket', '${TMPDIR}/a:5432', '--config', file]);
+    assert.equal(same.status, 0, same.stderr);
+    assert.equal(same.stdout.match(/local port 5432/g).length, 1);
+    const clash = run(['--show-config', '--forward-socket', '${TMPDIR}/a:6543', '--config', file]);
+    assert.equal(clash.status, 2);
+    assert.match(clash.stderr, /--forward-socket \$\{TMPDIR\}\/a: .* is already forwarded to port 5432/);
+  });
+
+  test('rejects a value without a valid port, or a path the program cannot use', () => {
+    const file = writeConfig({});
+    for (const [value, message] of [
+      ['nope.sock', /is not PATH:PORT/], [':5432', /is not PATH:PORT/], ['a.sock:0', /is not PATH:PORT/],
+      ['a.sock:70000', /is not PATH:PORT/], ['a.sock:5432', /not in a read-write path/],
+    ]) {
+      const result = run(['--show-config', '--forward-socket', value, '--config', file]);
+      assert.equal(result.status, 2, value);
+      assert.match(result.stderr, message, value);
+    }
   });
 });
