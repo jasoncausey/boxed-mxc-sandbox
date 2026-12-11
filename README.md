@@ -23,6 +23,7 @@ The first form loads `<name>.json` from the config directory: `$BOXED_CONFIG_DIR
 | `--allow-port PORT`         | Let the program reach `PORT` on this machine for this run (see [Proxy](#proxy)). May be repeated.                                                 |
 | `--allow-host HOST`         | Let the program reach `HOST` for this run when the proxy otherwise keeps it off the internet (see [Host rules](#host-rules)). May be repeated.     |
 | `--deny-host HOST`          | Have the proxy refuse `HOST` for this run (see [Host rules](#host-rules)). May be repeated.                                                       |
+| `--forward-socket PATH:PORT` | Relay a Unix socket at `PATH` to `PORT` on this machine for this run (see [Socket forwards](#socket-forwards)). May be repeated.                 |
 | `--print-config`            | Print the resolved MXC request JSON and exit.                                                                                                     |
 | `--show-config`             | Summarise what the program would be allowed to read, write and reach, and exit (see [Checking a config](#checking-a-config)).                     |
 | `--list-configs`            | List the named configs in the config directory, with the program each one runs, and exit.                                                         |
@@ -221,6 +222,14 @@ libpq looks for `.s.PGSQL.<port>` in the directory `PGHOST` names, so `psql` ins
 - The relay connects to `127.0.0.1`, then `::1`, on the given port. It works with or without `boxed.proxy`, and `--print-config` and `--dry-run` do not create the socket.
 - The program can reach that service with whatever access it gives any local client. For PostgreSQL, a default Homebrew install trusts every local connection, so the program can log in as any role, including a superuser. Give it a role of its own with only the rights it needs, and require a password in `pg_hba.conf`.
 - This has been checked on macOS. Bubblewrap on Linux should allow it, since the socket is reached through a bind-mounted path, but it is untested.
+
+`--forward-socket PATH:PORT` adds one for a single run. `PATH` is relative to the current directory and takes the same variables, so put `${TMPDIR}` in single quotes to keep the shell from expanding it first:
+
+```
+boxed --forward-socket '${TMPDIR}/.s.PGSQL.5432:5432' pi-locked
+```
+
+The program still needs `PGHOST` pointed at the socket's directory, from the config or with `export` inside the sandbox. The same path given twice with the same port counts once; with a different port it is an error.
 
 ### Filesystem access
 
